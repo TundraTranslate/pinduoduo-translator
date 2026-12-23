@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Tundra Translate</string>
+    <string name="service_description">Reads the Pinduoduo screen, covers the Chinese text and shows English on top. It works only while Pinduoduo is open. Screenshots are processed on this phone and are never saved or uploaded.</string>
+</resources>
