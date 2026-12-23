@@ -47,7 +47,8 @@ jobs:
           arch: x86_64
           target: google_apis
           profile: pixel_5
-          ram-size: 3072M
+          ram-size: 4096M
+          cores: 4
           script: ./ci/emulator-test.sh ${{ matrix.api }}
       - uses: actions/upload-artifact@v4
         if: always()

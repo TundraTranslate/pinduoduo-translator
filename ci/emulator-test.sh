@@ -6,6 +6,7 @@ shot() { adb exec-out screencap -p > "$OUT/$1.png"; }
 trap 'adb logcat -d > "$OUT/log.txt" || true' EXIT
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 adb install -r demo/build/outputs/apk/debug/demo-debug.apk
+adb shell settings put global hide_error_dialogs 1
 adb logcat -c
 adb shell am start -W -n ph.tundra.translate/.MainActivity
 for i in $(seq 90); do adb logcat -d -s TundraTranslate | grep -q MODEL_READY && break; sleep 2; done

@@ -59,10 +59,14 @@ class MainActivity : Activity() {
         service.text = if (on) "Translator is ON." else "Translator is OFF. Find Tundra Translate in the list and turn it on."
     }
 
-    private fun download() {
+    private fun download(triesLeft: Int = 4) {
         language.text = "Downloading Chinese and English (about 60 MB)…"
         ChineseToEnglish.download()
             .addOnSuccessListener { language.text = "Language files are ready."; Log.i("TundraTranslate", "MODEL_READY") }
-            .addOnFailureListener { language.text = "Download failed. Check your internet, then tap Download again."; Log.w("TundraTranslate", "Download failed", it) }
+            .addOnFailureListener {
+                Log.w("TundraTranslate", "Download failed, tries left: $triesLeft")
+                if (triesLeft > 0) language.postDelayed({ if (!isDestroyed) download(triesLeft - 1) }, 4000)
+                else language.text = "Download failed. Check your internet, then tap Download again."
+            }
     }
 }
