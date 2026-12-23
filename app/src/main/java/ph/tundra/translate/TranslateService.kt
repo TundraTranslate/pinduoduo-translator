@@ -18,6 +18,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.TextView
 import android.widget.Toast
 import com.google.android.gms.tasks.Tasks
@@ -45,9 +46,9 @@ class TranslateService : AccessibilityService() {
     private var active = false      // the shop app is in front
     private var enabled = true      // the EN button
     private var busy = false
-    private var generation = 0      // goes up when the screen moves, so late results are dropped
+    @Volatile private var generation = 0      // goes up when the screen moves, so late results are dropped
     private var dueAt = Long.MAX_VALUE
-    private var lastRun = 0L
+    @Volatile private var lastRun = 0L
     private var warned = false
 
     // Android 14 can capture the app window without our own overlay in it.
@@ -89,7 +90,7 @@ class TranslateService : AccessibilityService() {
             contentDescription = "Turn translation on or off"
             visibility = View.GONE
         }
-        val p = params(size, size, 0).apply { x = (6 * d).toInt(); y = (resources.displayMetrics.heightPixels * 0.4f).toInt() }
+        val p = params(size, size, 0).apply { x = resources.displayMetrics.widthPixels - size - (6 * d).toInt(); y = (resources.displayMetrics.heightPixels * 0.4f).toInt() }
         var downX = 0f; var downY = 0f; var startX = 0; var startY = 0; var dragged = false
         button.setOnTouchListener { _, e ->
             when (e.actionMasked) {
@@ -200,24 +201,24 @@ class TranslateService : AccessibilityService() {
         if (Build.VERSION.SDK_INT >= 34) {
             val bounds = Rect()
             root.window?.getBoundsInScreen(bounds)
-            takeScreenshotOfWindow(root.windowId, worker, callback(gen, bounds.left, bounds.top))
+            takeScreenshotOfWindow(root.windowId, worker, callback(gen, root, bounds.left, bounds.top))
         } else {
             // Hide our labels for a moment so they are not read back from the screenshot.
             val hide = overlay.isShowing
             if (hide) overlay.visibility = View.INVISIBLE
             main.postDelayed({
-                takeScreenshot(Display.DEFAULT_DISPLAY, worker, callback(gen, 0, 0))
+                takeScreenshot(Display.DEFAULT_DISPLAY, worker, callback(gen, root, 0, 0))
             }, if (hide) 90 else 0)
         }
     }
 
-    private fun callback(gen: Int, dx: Int, dy: Int) = object : TakeScreenshotCallback {
+    private fun callback(gen: Int, root: AccessibilityNodeInfo, dx: Int, dy: Int) = object : TakeScreenshotCallback {
         override fun onSuccess(result: ScreenshotResult) {
             main.post { overlay.visibility = View.VISIBLE }
             val bitmap = result.hardwareBuffer.use { buffer ->
                 Bitmap.wrapHardwareBuffer(buffer, result.colorSpace)?.copy(Bitmap.Config.ARGB_8888, false)
             }
-            if (bitmap == null) done(gen, null) else read(bitmap, gen, dx, dy)
+            if (bitmap == null) main.post { busy = false } else read(bitmap, gen, root, dx, dy)
         }
 
         override fun onFailure(code: Int) {
@@ -231,28 +232,58 @@ class TranslateService : AccessibilityService() {
         }
     }
 
-    private fun read(bitmap: Bitmap, gen: Int, dx: Int, dy: Int) {
+    private fun read(bitmap: Bitmap, gen: Int, root: AccessibilityNodeInfo, dx: Int, dy: Int) {
         recognizer.process(InputImage.fromBitmap(bitmap, 0))
             .addOnSuccessListener(worker) { text ->
+                val exact = exactTexts(root, dx, dy)
                 val pieces = text.textBlocks.flatMap { block ->
                     TextRules.group(block.lines.mapNotNull { l ->
                         l.boundingBox?.let { Line(l.text, Box(it.left, it.top, it.right, it.bottom)) }
                     })
+                }.map { TextRules.correct(it, exact) }
+                val made = HashMap<Piece, Label>()
+                fun labels() = pieces.mapNotNull { p ->
+                    made[p] ?: ChineseToEnglish.cached(p.text)?.let { label(bitmap, p, it, dx, dy) }?.also { made[p] = it }
                 }
-                val waiting = pieces.map { it.text }.distinct()
-                    .filter { ChineseToEnglish.cached(it) == null }
-                    .map { ChineseToEnglish.translate(it) }
-                Tasks.whenAllComplete(waiting).addOnCompleteListener(worker) {
-                    val failed = waiting.isNotEmpty() && waiting.all { !it.isSuccessful }
-                    val labels = pieces.mapNotNull { p ->
-                        ChineseToEnglish.cached(p.text)?.let { label(bitmap, p, it, dx, dy) }
+                val waiting = pieces.map { it.text }.distinct().filter { ChineseToEnglish.cached(it) == null }
+                // Show what is already known at once, then add the rest as it is translated.
+                if (waiting.isNotEmpty()) show(gen, labels())
+                val tasks = waiting.map { t ->
+                    ChineseToEnglish.translate(t).addOnSuccessListener(worker) { if (gen == generation) show(gen, labels()) }
+                }
+                Tasks.whenAllComplete(tasks).addOnCompleteListener(worker) {
+                    val all = labels()
+                    Log.i(TAG, "pieces=${pieces.size} labels=${all.size} ms=${SystemClock.uptimeMillis() - lastRun}")
+                    show(gen, all)
+                    main.post {
+                        busy = false
+                        if (tasks.isNotEmpty() && tasks.all { !it.isSuccessful }) warnNoLanguage()
                     }
-                    Log.i(TAG, "pieces=${pieces.size} labels=${labels.size}")
-                    done(gen, labels)
-                    if (failed) main.post(::warnNoLanguage)
                 }
             }
-            .addOnFailureListener(worker) { e -> Log.w(TAG, "Could not read the screen", e); done(gen, null) }
+            .addOnFailureListener(worker) { e ->
+                Log.w(TAG, "Could not read the screen", e)
+                main.post { busy = false }
+            }
+    }
+
+    /** Chinese text that the app itself exposes, in screenshot coordinates. */
+    private fun exactTexts(root: AccessibilityNodeInfo, dx: Int, dy: Int): List<Line> {
+        val out = ArrayList<Line>()
+        val queue = ArrayDeque(listOf(root))
+        var visited = 0
+        val r = Rect()
+        while (queue.isNotEmpty() && visited++ < 500) {
+            val n = queue.removeFirst()
+            if (!n.isVisibleToUser) continue
+            val t = n.text?.toString()
+            if (t != null && t.length < 300 && t.any(TextRules::isHan)) {
+                n.getBoundsInScreen(r)
+                out += Line(t, Box(r.left - dx, r.top - dy, r.right - dx, r.bottom - dy))
+            }
+            for (i in 0 until n.childCount) n.getChild(i)?.let(queue::addLast)
+        }
+        return out
     }
 
     private fun label(src: Bitmap, p: Piece, english: String, dx: Int, dy: Int): Label? {
@@ -266,16 +297,21 @@ class TranslateService : AccessibilityService() {
         val crop = Bitmap.createBitmap(src, l, t, r - l, b - t)
         val half = Bitmap.createScaledBitmap(crop, ((r - l) / 4).coerceAtLeast(1), ((b - t) / 4).coerceAtLeast(1), true)
         val small = Bitmap.createScaledBitmap(half, ((r - l) / 28).coerceAtLeast(2), ((b - t) / 28).coerceAtLeast(2), true)
-        val px = IntArray(small.width * small.height).also { small.getPixels(it, 0, small.width, 0, 0, small.width, small.height) }
-        val color = Color.rgb(px.sumOf(Color::red) / px.size, px.sumOf(Color::green) / px.size, px.sumOf(Color::blue) / px.size)
-        return Label(Box(l + dx, t + dy, r + dx, b + dy), small, color, p.lineHeight, english)
+        return Label(Box(l + dx, t + dy, r + dx, b + dy), small, background(crop), p.lineHeight, english)
     }
 
-    private fun done(gen: Int, labels: List<Label>?) {
-        main.post {
-            busy = false
-            if (gen == generation && active && enabled && labels != null) overlay.show(labels)
-        }
+    /** The middle value of the pixels along the edge, which is the color behind the text. */
+    private fun background(crop: Bitmap): Int {
+        val w = crop.width
+        val top = IntArray(w).also { crop.getPixels(it, 0, w, 0, 0, w, 1) }
+        val bottom = IntArray(w).also { crop.getPixels(it, 0, w, 0, crop.height - 1, w, 1) }
+        val all = top + bottom
+        fun middle(f: (Int) -> Int) = all.map(f).sorted()[all.size / 2]
+        return Color.rgb(middle(Color::red), middle(Color::green), middle(Color::blue))
+    }
+
+    private fun show(gen: Int, labels: List<Label>) {
+        main.post { if (gen == generation && active && enabled) overlay.show(labels) }
     }
 
     private fun warnNoLanguage() {

@@ -44,7 +44,7 @@ object TextRules {
         "查看物流" to "Track", "收货地址" to "Address",
     )
 
-    private val sold = Regex("^(?:已拼|已售|总售|全店总售)([0-9.]+)(万?)(\\+?)件?$")
+    private val sold = Regex("^([^\u4e00-\u9fff]*)(?:已拼|已售|总售|全店总售)([0-9.]+)(万?)(\\+?)件?$")
 
     fun isHan(c: Char) = c in '\u4e00'..'\u9fff' || c in '\u3400'..'\u4dbf'
 
@@ -55,15 +55,38 @@ object TextRules {
         val s = clean(raw)
         glossary[s]?.let { return it }
         val m = sold.find(s) ?: return null
-        val number = m.groupValues[1].toBigDecimalOrNull() ?: return null
-        val total = if (m.groupValues[2].isEmpty()) number else number * BigDecimal(10000)
-        return "%,d".format(java.util.Locale.US, total.toBigInteger()) + m.groupValues[3] + " sold"
+        val price = m.groupValues[1].let { if (it.isEmpty()) "" else "$it  " }
+        val number = m.groupValues[2].toBigDecimalOrNull() ?: return null
+        val total = if (m.groupValues[3].isEmpty()) number else number * BigDecimal(10000)
+        return price + "%,d".format(java.util.Locale.US, total.toBigInteger()) + m.groupValues[4] + " sold"
     }
 
     /** Single characters are often icons that were misread, so they need a glossary entry. */
     fun worthTranslating(s: String): Boolean {
         val han = s.count(::isHan)
         return han >= 2 || (han == 1 && known(s) != null)
+    }
+
+    /**
+     * The camera-style reader can mistake one character for another. When the app itself
+     * exposes nearly the same text at the same place, that exact text is used instead.
+     */
+    fun correct(p: Piece, exact: List<Line>): Piece {
+        val x = (p.box.left + p.box.right) / 2
+        val y = (p.box.top + p.box.bottom) / 2
+        val seen = clean(p.text)
+        val match = exact.filter { x in it.box.left..it.box.right && y in it.box.top..it.box.bottom }
+            .map { clean(it.text) }
+            .filter { it.length in (seen.length * 0.75).toInt()..(seen.length * 1.34).toInt() + 1 }
+            .map { it to overlap(seen, it) }
+            .filter { it.second >= 0.6 }
+            .maxByOrNull { it.second } ?: return p
+        return p.copy(text = match.first)
+    }
+
+    private fun overlap(a: String, b: String): Double {
+        val left = b.toMutableList()
+        return a.count { left.remove(it) }.toDouble() / maxOf(a.length, b.length, 1)
     }
 
     /** Joins the lines of a wrapped sentence, but keeps separate labels separate. */

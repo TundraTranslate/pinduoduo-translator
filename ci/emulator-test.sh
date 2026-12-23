@@ -15,10 +15,12 @@ adb shell settings put secure enabled_accessibility_services ph.tundra.translate
 adb shell settings put secure accessibility_enabled 1
 sleep 3
 adb shell am start -W -n ph.tundra.demoshop/.ShopActivity
-sleep 12; shot 2-shop
+waitscan() { for i in $(seq 45); do [ "$(adb logcat -d -s TundraTranslate | grep -cE "labels=[1-9]" || true)" -ge "$1" ] && return 0; sleep 1; done; echo "No translation $1"; shot timeout; return 1; }
+waitscan 1; sleep 2; shot 2-shop
+N=$(adb logcat -d -s TundraTranslate | grep -cE "labels=[1-9]")
 read -r W H < <(adb shell wm size | tail -1 | grep -oE '[0-9]+x[0-9]+' | tr x ' ')
 adb shell input swipe $((W/2)) $((H*3/4)) $((W/2)) $((H/3)) 600
-sleep 6; shot 3-scrolled
+waitscan $((N+1)); sleep 2; shot 3-scrolled
 adb shell input keyevent HOME; sleep 3; shot 4-home
 adb logcat -d -s TundraTranslate
 adb logcat -d -s TundraTranslate | grep -qE 'labels=[1-9]'

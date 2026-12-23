@@ -30,7 +30,7 @@ class OverlayView(context: Context) : View(context) {
     val isShowing get() = labels.isNotEmpty()
 
     fun show(new: List<Label>) {
-        new.forEach { it.layout = fit(it) }
+        new.forEach { if (it.layout == null) it.layout = fit(it) }
         labels = new
         invalidate()
     }
@@ -80,7 +80,7 @@ class OverlayView(context: Context) : View(context) {
             clip.addRoundRect(rect, r, r, Path.Direction.CW)
             canvas.clipPath(clip)
             canvas.drawBitmap(l.patch, null, rect, patchPaint)
-            tint.color = (l.averageColor and 0xFFFFFF) or (0xA0 shl 24)
+            tint.color = (l.averageColor and 0xFFFFFF) or (0xD2 shl 24)
             canvas.drawRect(rect, tint)
             canvas.restore()
             val t = l.layout ?: continue
